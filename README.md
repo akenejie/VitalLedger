@@ -106,7 +106,7 @@
 
 ## 📝 License
 
-The source code is [licensed Material Equivalence Public License v0.3（MEPLv0.3）](https://github.com/akenejie/mepl)
+The source code is licensed [Material Equivalence Public License v0.3（MEPLv0.3）](https://github.com/akenejie/mepl)
 
 ---
 
