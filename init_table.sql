@@ -195,7 +195,8 @@ CREATE TABLE t_payments (
 	amount INTEGER NOT NULL,  -- 資産の増減：マイナスは支払い、プラスは受取・還元
 	remaining_amount INTEGER NOT NULL, -- 資金移動後（現在でない）の残高スナップショット（高速化のためのおまけの定数、計算ミス→再計算で変化あり）
 	expiry_at REAL,           -- この資金バッチの有効期限 (NULL=無期限)。特に期間限定ポイントに用いる。負の移動の場合は負債消滅等に利用可。
-	usage_restriction TEXT,   -- NULLなら用途制限なし、文字列があれば「用途限定」	note TEXT,
+	usage_restriction TEXT,   -- NULLなら用途制限なし、文字列があれば「用途限定」
+	note TEXT,
 
 	-- 資金移動の性質（MAINの合計が商品価格と一致すれば良い）
 	-- MAIN: 商品価格との相殺対象 (買い物での支払い、割り勘の支払など)

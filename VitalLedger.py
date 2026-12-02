@@ -10,7 +10,8 @@ from datetime import timedelta
 # 0. 定数・ユーティリティ
 # ==========================================
 DB_NAME = "VitalLedger.sqlite3"
-SQL_FILE = "VitalLedger.sql"
+SQL_FILE = "init_table.sql"          # テーブル定義
+SAMPLE_SQL_FILE = "init_setup_sample.sql"  # 初期設定サンプルデータ
 
 def datetime_to_serial(dt):
 	"""PythonのdatetimeをExcelシリアル値(REAL)に変換"""
@@ -116,6 +117,44 @@ table_map = {
 	'OUT_EAT': 'm_foods_processed' # 外食は加工食品DBを利用
 }
 
+# 栄養素・味覚のカラム定義 (スキーマの全キー)
+NUTRIENT_COLUMNS = [
+	('energy_kcal', "エネルギーkcal"), ('protein_g', "タンパク質g"),
+	('fat_g', "脂質g"), ('carb_g', "炭水化物g"), ('salt_equiv_g', "食塩相当量g")
+]
+TASTE_COLUMNS = [
+	('taste_sweet', "甘味"), ('taste_salty', "塩味"), ('taste_sour', "酸味"),
+	('taste_bitter', "苦味"), ('taste_umami', "旨味"), ('taste_pungent', "辛味"),
+	('taste_cooling', "清涼感"), ('taste_astringency', "渋味"),
+	('taste_richness', "コク"), ('taste_sharpness', "キレ")
+]
+
+def ask_yes_no(prompt, default=False):
+	"""y/n入力ヘルパー (空入力時はdefault)"""
+	ans = get_input(prompt, required=False, cast_func=str)
+	if ans is None: return default
+	ans = ans.lower()
+	if ans in ('y', 'yes'): return True
+	if ans in ('n', 'no'): return False
+	return default
+
+def print_header(cols):
+	"""cols = [(text, width, align), ...] のヘッダ行と区切り行を出力"""
+	line_parts = []
+	div_parts = []
+	for text, w, align in cols:
+		line_parts.append(pad_str(text, w, align))
+		div_parts.append("-" * w)
+	print(" | ".join(line_parts))
+	print("-+-".join(div_parts))
+
+def print_row(cols):
+	"""cols = [(text, width, align), ...] の1行を出力"""
+	line_parts = []
+	for text, w, align in cols:
+		line_parts.append(pad_str(text, w, align))
+	print(" | ".join(line_parts))
+
 # ==========================================
 # 1. データベース管理クラス
 # ==========================================
@@ -139,27 +178,81 @@ class Database:
 			print(f"[Error] {SQL_FILE} が見つかりません。")
 			sys.exit(1)
 		try:
+			# 1. テーブル定義 (init_table.sql)
 			with open(SQL_FILE, 'r', encoding='utf-8') as f:
 				self.cursor.executescript(f.read())
 			self.conn.commit()
-			print("DB初期化完了。")
+			print(f"DB初期化完了 ({SQL_FILE})。")
+
+			# 2. 初期設定サンプルデータ (init_setup_sample.sql)
+			if os.path.exists(SAMPLE_SQL_FILE):
+				if ask_yes_no("サンプルデータ(init_setup_sample.sql)を読み込みますか？ (y/N)"):
+					self.load_sample_data()
 		except Exception as e:
 			print(f"DB初期化エラー: {e}")
 			sys.exit(1)
 
+	def load_sample_data(self):
+		"""init_setup_sample.sql の初期設定データを読み込む"""
+		if not os.path.exists(SAMPLE_SQL_FILE):
+			print(f"[Error] {SAMPLE_SQL_FILE} が見つかりません。")
+			return
+		try:
+			with open(SAMPLE_SQL_FILE, 'r', encoding='utf-8') as f:
+				self.cursor.executescript(f.read())
+			self.conn.commit()
+			print("サンプルデータの読み込み完了。")
+		except Exception as e:
+			print(f"サンプルデータ読み込みエラー (重複等): {e}")
+			self.conn.rollback()
+
 	def ensure_snapshot_tables(self):
 		try:
+			# init_table.sql の定義と同一スキーマ
 			self.cursor.execute("""
 				CREATE TABLE IF NOT EXISTS t_wallet_balances (
-					wallet_id INTEGER PRIMARY KEY,
-					current_amount REAL NOT NULL DEFAULT 0,
-					updated_at REAL,
-					FOREIGN KEY(wallet_id) REFERENCES m_wallets(id)
+					id INTEGER PRIMARY KEY AUTOINCREMENT,
+					wallet_id INTEGER NOT NULL,
+					origin_payment_id INTEGER,
+					current_amount INTEGER NOT NULL DEFAULT 0,
+					updated_at REAL NOT NULL,
+					FOREIGN KEY (wallet_id) REFERENCES m_wallets(id),
+					FOREIGN KEY (origin_payment_id) REFERENCES t_payments(id)
 				)
 			""")
+			self.conn.commit()
+
+			# --- 追加: 旧残高スナップショットの移行 (Migration) ---
+			cur = self.conn.cursor()
+			# 再構築中は外部キー検証を一時無効化
+			cur.execute("PRAGMA foreign_keys = OFF")
+			cur.execute("PRAGMA table_info(t_wallet_balances)")
+			cols = [info[1] for info in cur.fetchall()]
+			if cols and 'origin_payment_id' not in cols:
+				print("DB Update: t_wallet_balances に origin_payment_id を追加します")
+				cur.execute("ALTER TABLE t_wallet_balances ADD COLUMN origin_payment_id INTEGER")
+			if cols and 'id' not in cols:
+				print("DB Update: t_wallet_balances を新スキーマへ再構築します")
+				cur.execute("""
+					CREATE TABLE t_wallet_balances_new (
+						id INTEGER PRIMARY KEY AUTOINCREMENT,
+						wallet_id INTEGER NOT NULL,
+						origin_payment_id INTEGER,
+						current_amount INTEGER NOT NULL DEFAULT 0,
+						updated_at REAL NOT NULL,
+						FOREIGN KEY (wallet_id) REFERENCES m_wallets(id),
+						FOREIGN KEY (origin_payment_id) REFERENCES t_payments(id)
+					)
+				""")
+				cur.execute("""
+					INSERT INTO t_wallet_balances_new (wallet_id, origin_payment_id, current_amount, updated_at)
+					SELECT wallet_id, origin_payment_id, current_amount, COALESCE(updated_at, 0) FROM t_wallet_balances
+				""")
+				cur.execute("DROP TABLE t_wallet_balances")
+				cur.execute("ALTER TABLE t_wallet_balances_new RENAME TO t_wallet_balances")
+			cur.execute("PRAGMA foreign_keys = ON")
 
 			# --- 追加: 在庫テーブルへの列追加 (Migration) ---
-			cur = self.conn.cursor()
 			cur.execute("PRAGMA table_info(t_inventory)")
 			cols = [info[1] for info in cur.fetchall()]
 			if 'expiration_type' not in cols:
@@ -167,8 +260,8 @@ class Database:
 				cur.execute("ALTER TABLE t_inventory ADD COLUMN expiration_type TEXT DEFAULT 'ESTIMATE'")
 
 			self.conn.commit()
-		except:
-			pass
+		except Exception as e:
+			print(f"マイグレーション警告: {e}")
 
 	def close(self):
 		if self.conn: self.conn.close()
@@ -292,6 +385,355 @@ class MasterManager:
 		cur.execute(sql)
 		return cur.fetchall()
 
+	# ==========================================
+	# マスタ管理 (SQLファイル群の全キーを網羅する登録/一覧機能)
+	# ==========================================
+
+	def _select_currency(self, prompt, required=True):
+		"""通貨を選択させてIDを返す (required=Falseなら空入力でNULL)"""
+		cur = self.db.cursor
+		cur.execute("SELECT id, code, name FROM m_currencies ORDER BY id")
+		rows = cur.fetchall()
+		for r in rows:
+			print(f"  {r['id']}: {r['name']} ({r['code']})")
+		suffix = " (ID, Enter=NULL)" if not required else " (ID)"
+		while True:
+			sel = get_input(prompt + suffix, required=required)
+			if sel is None: return None
+			if sel.isdigit() and any(int(sel) == r['id'] for r in rows):
+				return int(sel)
+			print("無効なIDです。")
+
+	def _select_wallet(self, prompt, required=True):
+		"""財布を選択させてIDを返す (required=Falseなら空入力でNULL)"""
+		wallets = self.get_wallets_with_currency()
+		for i, w in enumerate(wallets):
+			print(f"  {i+1}: {w['name']} ({w['currency_name']})")
+		suffix = " (番号, Enter=NULL)" if not required else " (番号)"
+		while True:
+			sel = get_input(prompt + suffix, required=required)
+			if sel is None: return None
+			if sel.isdigit() and 1 <= int(sel) <= len(wallets):
+				return wallets[int(sel) - 1]['id']
+			print("無効な番号です。")
+
+	# --- I. 通貨・財布マスタ (m_currencies / t_currency_rates / m_wallets) ---
+
+	def register_currency(self):
+		"""m_currencies の全キー (code, name, display_unit, start_at, end_at, successor_id) を登録"""
+		print("\n=== 通貨登録 (m_currencies) ===")
+		code = get_input("コード (例: JPY, R_PT)")
+		name = get_input("通貨名 (例: 楽天ポイント)")
+		unit = get_input("表示単位 (例: 円, pt)", required=False)
+		start_in = get_input("出現日 YYYYMMDD (任意)", required=False)
+		start_at = parse_date_input(start_in) if start_in else None
+		end_in = get_input("消滅日 YYYYMMDD (任意)", required=False)
+		end_at = parse_date_input(end_in) if end_in else None
+		successor_id = self._select_currency("継承先通貨", required=False)
+
+		cur = self.db.cursor
+		cur.execute("""
+			INSERT INTO m_currencies (code, name, display_unit, start_at, end_at, successor_id)
+			VALUES (?, ?, ?, ?, ?, ?)
+		""", (code, name, unit, start_at, end_at, successor_id))
+		self.db.conn.commit()
+		print(f"通貨を登録しました (ID: {cur.lastrowid})")
+
+	def register_currency_rate(self):
+		"""t_currency_rates の全キー (currency_id, rate_to_jpy, change_type, effective_at) を登録"""
+		print("\n=== 為替レート登録 (t_currency_rates) ===")
+		currency_id = self._select_currency("対象通貨")
+		rate = get_input("1単位あたりの円価格", cast_func=float)
+		t_in = get_input("種類 (1:VALUE_ADJUST=為替変動 2:QUANTITY_ADJUST=デノミ等) [def:1]", required=False)
+		change_type = 'QUANTITY_ADJUST' if t_in == '2' else 'VALUE_ADJUST'
+		eff_in = get_input("適用日 YYYYMMDD (Enter=今日)", required=False)
+		effective_at = parse_date_input(eff_in) if eff_in else datetime_to_serial(datetime.datetime.now())
+
+		cur = self.db.cursor
+		cur.execute("""
+			INSERT INTO t_currency_rates (currency_id, rate_to_jpy, change_type, effective_at)
+			VALUES (?, ?, ?, ?)
+		""", (currency_id, rate, change_type, effective_at))
+		self.db.conn.commit()
+		print("レートを登録しました。")
+
+	def show_currencies(self):
+		"""m_currencies の全キーと最新レート(t_currency_rates)を一覧表示"""
+		cur = self.db.cursor
+		cur.execute("""
+			SELECT c.*, s.name AS successor_name,
+				(SELECT r.rate_to_jpy FROM t_currency_rates r
+				 WHERE r.currency_id = c.id ORDER BY r.effective_at DESC LIMIT 1) AS latest_rate
+			FROM m_currencies c
+			LEFT JOIN m_currencies s ON c.successor_id = s.id
+			ORDER BY c.id
+		""")
+		rows = cur.fetchall()
+		print("\n=== 通貨一覧 ===")
+		cols = [("ID", 4, 'left'), ("コード", 7, 'left'), ("通貨名", 18, 'left'), ("単位", 4, 'left'),
+				("開始", 11, 'left'), ("終了", 11, 'left'), ("継承先", 14, 'left'), ("最新レート", 10, 'right')]
+		print_header(cols)
+		for r in rows:
+			start = format_serial(r['start_at'], "%Y/%m/%d") if r['start_at'] else "---"
+			end = format_serial(r['end_at'], "%Y/%m/%d") if r['end_at'] else "---"
+			rate = f"{r['latest_rate']:g}" if r['latest_rate'] is not None else "---"
+			print_row([
+				(str(r['id']), 4, 'left'), (r['code'], 7, 'left'), (r['name'], 18, 'left'),
+				(r['display_unit'] or "", 4, 'left'), (start, 11, 'left'), (end, 11, 'left'),
+				(r['successor_name'] or "---", 14, 'left'), (rate, 10, 'right')
+			])
+
+	def register_wallet(self):
+		"""m_wallets の全キー (name, currency_id, wallet_group, is_active) を登録"""
+		print("\n=== 財布登録 (m_wallets) ===")
+		name = get_input("財布名")
+		currency_id = self._select_currency("通貨")
+		print("種類: 1:CASH(現金) 2:BANK(銀行) 3:POINT(ポイント) 4:RISKY(投資)")
+		g_in = get_input("選択 [def:1]", required=False)
+		wallet_group = {'2': 'BANK', '3': 'POINT', '4': 'RISKY'}.get(g_in, 'CASH')
+
+		cur = self.db.cursor
+		cur.execute("""
+			INSERT INTO m_wallets (name, currency_id, wallet_group, is_active)
+			VALUES (?, ?, ?, 1)
+		""", (name, currency_id, wallet_group))
+		wallet_id = cur.lastrowid
+		# 残高スナップショット (0) を初期作成
+		cur.execute("INSERT INTO t_payments (wallet_id, amount, remaining_amount) VALUES (?, 0, 0)", (wallet_id,))
+		cur.execute("""
+			INSERT INTO t_wallet_balances (wallet_id, current_amount, updated_at)
+			VALUES (?, 0, ?)
+		""", (wallet_id, datetime_to_serial(datetime.datetime.now())))
+		self.db.conn.commit()
+		print(f"財布を登録しました (ID: {wallet_id})")
+
+	def close_wallet(self):
+		"""m_wallets の is_active=0 と closed_at を設定する (財布廃止)"""
+		print("\n=== 財布廃止 (m_wallets) ===")
+		cur = self.db.cursor
+		cur.execute("SELECT id, name FROM m_wallets WHERE is_active = 1 ORDER BY id")
+		rows = cur.fetchall()
+		if not rows:
+			print("有効な財布がありません。")
+			return
+		for r in rows:
+			print(f"  {r['id']}: {r['name']}")
+		sel = get_input("廃止する財布ID (Enter=キャンセル)", required=False)
+		if not sel or not sel.isdigit(): return
+		wid = int(sel)
+		target = next((r for r in rows if r['id'] == wid), None)
+		if not target:
+			print("無効なIDです。")
+			return
+		if not ask_yes_no(f"「{target['name']}」を廃止しますか？ (y/N)"):
+			return
+		cur.execute("""
+			UPDATE m_wallets SET is_active = 0, closed_at = ? WHERE id = ?
+		""", (datetime_to_serial(datetime.datetime.now()), wid))
+		self.db.conn.commit()
+		print("廃止しました。")
+
+	# --- III. カテゴリ (m_categories) ---
+
+	def register_category(self):
+		"""m_categories の全キー (name, type) を登録 (type=NULL可)"""
+		print("\n=== カテゴリ登録 (m_categories) ===")
+		name = get_input("カテゴリ名")
+		t_in = get_input("種類 (1:EXPENSE 2:INCOME 3:なし=NULL) [def:1]", required=False)
+		cat_type = {'2': 'INCOME'}.get(t_in, 'EXPENSE') if t_in != '3' else None
+		cur = self.db.cursor
+		cur.execute("INSERT INTO m_categories (name, type) VALUES (?, ?)", (name, cat_type))
+		self.db.conn.commit()
+		print(f"カテゴリを登録しました (ID: {cur.lastrowid})")
+
+	# --- II. 食品マスタ (m_foods_universal / m_foods_measured / m_foods_processed) ---
+
+	def register_or_edit_food_master(self):
+		"""食品マスタの全キーを登録/編集する (栄養素・味覚を含む)"""
+		print("\n=== 食品マスタ登録/編集 ===")
+		print(" 1: UNIVERSAL(普遍的食品) 2: MEASURED(計測食品) 3: PROCESSED(加工食品・外食)")
+		sel = get_input("種別", cast_func=str)
+		f_type = {'1': 'UNIVERSAL', '2': 'MEASURED', '3': 'PROCESSED'}.get(sel)
+		if not f_type:
+			print("無効な種別です。")
+			return
+		table = table_map[f_type]
+
+		target_id = None
+		search = ""
+		while True:
+			search = get_input("食品名 (検索)")
+			candidates = self.find_food_master_fuzzy_strict(search, f_type)
+			exact = next((c for c in candidates if c['name'] == search), None)
+			if exact:
+				target_id = exact['id']
+				print(f"既存マスタ「{exact['name']}」を編集します。")
+				break
+			if candidates:
+				for i, c in enumerate(candidates):
+					print(f"  {i+1}: {c['name']}")
+				print(" n: この名前で新規登録, s: 再検索")
+				ans = get_input("選択", cast_func=str).lower()
+				if ans.isdigit() and 1 <= int(ans) <= len(candidates):
+					target_id = candidates[int(ans) - 1]['id']
+					break
+				if ans == 'n':
+					break
+				continue  # 再検索
+			ans = get_input("候補なし。n: 新規登録, s: 再検索", cast_func=str).lower()
+			if ans in ('n', ''):
+				break
+
+		if target_id:
+			cur = self.db.cursor
+			cur.execute(f"SELECT name FROM {table} WHERE id = ?", (target_id,))
+			current_name = cur.fetchone()['name']
+			name = get_input(f"食品名 [def: {current_name}]", required=False) or current_name
+		else:
+			name = get_input("食品名", required=False) or search
+		data = self._ask_food_fields(f_type, target_id)
+
+		cur = self.db.cursor
+		if target_id:
+			sets = ", ".join(f"{k} = ?" for k in data)
+			cur.execute(
+				f"UPDATE {table} SET name = ?, {sets} WHERE id = ?",
+				[name] + list(data.values()) + [target_id]
+			)
+		else:
+			cols = ["name"] + list(data.keys())
+			ph = ", ".join(["?"] * len(cols))
+			cur.execute(
+				f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({ph})",
+				[name] + list(data.values())
+			)
+		self.db.conn.commit()
+		print("食品マスタを保存しました。")
+
+	def _ask_food_fields(self, f_type, food_id=None):
+		"""食品種別固有の属性 + 栄養素 + 味覚10種の全キーを入力させる"""
+		cur = self.db.cursor
+		current = None
+		if food_id:
+			cur.execute(f"SELECT * FROM {table_map[f_type]} WHERE id = ?", (food_id,))
+			current = cur.fetchone()
+
+		def cur_val(key, default=None):
+			if current is not None and current[key] is not None:
+				return current[key]
+			return default
+
+		def ask(key, label, cast_func=float, default=None):
+			v = get_input(f"{label} [def: {cur_val(key, default)}]", required=False, cast_func=cast_func)
+			return v if v is not None else cur_val(key, default)
+
+		data = {}
+		if f_type == 'UNIVERSAL':
+			data['standard_unit_name'] = ask('standard_unit_name', "標準単位名(個/本/枚)", cast_func=str)
+			data['standard_weight_g'] = ask('standard_weight_g', "標準重量(g)")
+			data['edible_part_rate'] = ask('edible_part_rate', "可食部率(0-1)")
+			data['shelf_life_days_guideline'] = ask('shelf_life_days_guideline', "冷蔵目安日数(0.5=12時間)")
+		elif f_type == 'MEASURED':
+			v = get_input(f"調味料フラグ (y/n) [def: {'y' if cur_val('is_seasoning', 1) else 'n'}]", required=False)
+			data['is_seasoning'] = cur_val('is_seasoning', 1) if not v else (1 if v.lower() == 'y' else 0)
+		elif f_type == 'PROCESSED':
+			data['manufacturer'] = ask('manufacturer', "製造会社/チェーン名", cast_func=str)
+			data['serving_name'] = ask('serving_name', "1食分の名称", cast_func=str, default='1食')
+			data['weight_per_serving_g'] = ask('weight_per_serving_g', "1食あたり重量(g)")
+
+		unit_note = " (100gあたり)" if f_type == 'MEASURED' else " (1単位あたり)"
+		for key, label in NUTRIENT_COLUMNS:
+			data[key] = ask(key, label + unit_note)
+		for key, label in TASTE_COLUMNS:
+			data[key] = ask(key, label)
+		return data
+
+	# --- VI. 還元権利 (m_reward_rules / m_reward_source_wallets / t_reward_logs) ---
+
+	def register_reward_rule(self):
+		"""m_reward_rules の全キー + 還元対象財布 (m_reward_source_wallets) を登録"""
+		print("\n=== 還元ルール登録 (m_reward_rules) ===")
+		name = get_input("ルール名 (例: カード1%還元)")
+		target_wallet_id = self._select_wallet("還元先財布(ポイントが貯まる財布)")
+		unit_amount = get_input("unit_amount (この円数につき) [def: 200]", required=False, cast_func=int) or 200
+		grant_amount = get_input("grant_amount (付与pt) [def: 1]", required=False, cast_func=int) or 1
+		p_in = get_input("period_type (1:TRANSACTION=取引毎 2:MONTHLY=月累計 3:YEARLY=年累計) [def:1]", required=False)
+		period_type = {'2': 'MONTHLY', '3': 'YEARLY'}.get(p_in, 'TRANSACTION')
+		period_start_day = None
+		if period_type != 'TRANSACTION':
+			period_start_day = get_input("period_start_day (日 or 年始からの累計日数, 空=暦通り)", required=False, cast_func=int)
+		max_in = get_input("max_times_per_period (空/0=無制限)", required=False, cast_func=int)
+		max_times = max_in if max_in else None
+
+		cur = self.db.cursor
+		cur.execute("""
+			INSERT INTO m_reward_rules
+				(name, target_wallet_id, unit_amount, grant_amount, period_type, period_start_day, max_times_per_period)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
+		""", (name, target_wallet_id, unit_amount, grant_amount, period_type, period_start_day, max_times))
+		rule_id = cur.lastrowid
+
+		print("--- 還元対象財布 (どの財布からの支払いで発生するか) ---")
+		while True:
+			wid = self._select_wallet("対象財布 (Enter=終了)", required=False)
+			if wid is None: break
+			cur.execute("""
+				INSERT OR IGNORE INTO m_reward_source_wallets (rule_id, source_wallet_id)
+				VALUES (?, ?)
+			""", (rule_id, wid))
+		self.db.conn.commit()
+		print("還元ルールを登録しました。")
+
+	def show_reward_rules(self):
+		"""m_reward_rules と m_reward_source_wallets の全キーを一覧表示"""
+		cur = self.db.cursor
+		cur.execute("""
+			SELECT r.*, w.name AS target_name
+			FROM m_reward_rules r
+			JOIN m_wallets w ON r.target_wallet_id = w.id
+			ORDER BY r.id
+		""")
+		rows = cur.fetchall()
+		print("\n=== 還元ルール一覧 ===")
+		if not rows:
+			print("ルールがありません。")
+			return
+		for r in rows:
+			cur.execute("""
+				SELECT w.name FROM m_reward_source_wallets s
+				JOIN m_wallets w ON s.source_wallet_id = w.id
+				WHERE s.rule_id = ? ORDER BY w.id
+			""", (r['id'],))
+			sources = ", ".join(x['name'] for x in cur.fetchall()) or "---"
+			psd = f", 区切り{r['period_start_day']}" if r['period_start_day'] is not None else ""
+			mtp = f", 上限{r['max_times_per_period']}回" if r['max_times_per_period'] else ""
+			print(f" [{r['id']}] {r['name']}")
+			print(f"    還元先: {r['target_name']} / {r['unit_amount']}円→{r['grant_amount']}pt / {r['period_type']}{psd}{mtp}")
+			print(f"    対象財布: {sources}")
+
+	def show_reward_logs(self):
+		"""t_reward_logs (payment_id, rule_id) を直近50件表示"""
+		cur = self.db.cursor
+		cur.execute("""
+			SELECT rl.id, rl.payment_id, rl.rule_id, r.name AS rule_name,
+				p.amount, t.transaction_at
+			FROM t_reward_logs rl
+			JOIN m_reward_rules r ON rl.rule_id = r.id
+			JOIN t_payments p ON rl.payment_id = p.id
+			LEFT JOIN t_transactions t ON p.transaction_id = t.id
+			ORDER BY rl.id DESC LIMIT 50
+		""")
+		rows = cur.fetchall()
+		print("\n=== 還元ログ (直近50件) ===")
+		if not rows:
+			print("ログがありません。")
+			return
+		cols = [("ID", 5, 'left'), ("日時", 17, 'left'), ("ルール", 32, 'left'), ("支払額", 10, 'right')]
+		print_header(cols)
+		for r in rows:
+			d = format_serial(r['transaction_at'], "%Y/%m/%d %H:%M") if r['transaction_at'] else "---"
+			print_row([(str(r['id']), 5, 'left'), (d, 17, 'left'), (r['rule_name'], 32, 'left'), (str(r['amount']), 10, 'right')])
+
 # ==========================================
 # 3. レポートマネージャ (完全版)
 # ==========================================
@@ -299,22 +741,12 @@ class ReportManager:
 	def __init__(self, db: Database):
 		self.db = db
 
-	# --- 共通ヘルパー: 表出力 ---
+	# --- 共通ヘルパー: 表出力 (モジュール関数 print_header/print_row へ委譲) ---
 	def _print_header(self, cols):
-		"""cols = [(text, width, align), ...]"""
-		line_parts = []
-		div_parts = []
-		for text, w, align in cols:
-			line_parts.append(pad_str(text, w, align))
-			div_parts.append("-" * w)
-		print(" | ".join(line_parts))
-		print("-+-".join(div_parts))
+		print_header(cols)
 
 	def _print_row(self, cols):
-		line_parts = []
-		for text, w, align in cols:
-			line_parts.append(pad_str(text, w, align))
-		print(" | ".join(line_parts))
+		print_row(cols)
 
 	# --- データ取得ロジック ---
 	def _fetch_daily_nutrition(self, start_serial, end_serial):
@@ -544,11 +976,16 @@ class ReportManager:
 		for d in details:
 			gross = int(d['unit_price_ex_tax'] * d['quantity'] * (1 + d['tax_rate']))
 			calc_sum += gross
-			dest_map = {'EAT_NOW':'即食', 'FRIDGE':'冷蔵', 'FREEZER':'冷凍', 'PANTRY':'常温'}
+			dest_map = {'EAT_NOW':'即食', 'FRIDGE':'冷蔵', 'FREEZER':'冷凍', 'PANTRY':'常温', 'GIFT':'譲渡'}
 			dest_str = dest_map.get(d['destination'], '他')
 
+			item_name = d['item_name_receipt']
+			# 中古・評価の表示 (is_used, condition_rank)
+			if d['is_used']:
+				item_name += f"〔中古{d['condition_rank'] or '-'}〕"
+
 			self._print_row([
-				(d['item_name_receipt'], 20, 'left'),
+				(item_name, 20, 'left'),
 				(f"{int(d['unit_price_ex_tax'])}", 8, 'right'),
 				(f"{d['quantity']:g}", 6, 'right'),
 				(f"{gross}", 8, 'right'),
@@ -557,11 +994,13 @@ class ReportManager:
 
 		print()
 		print(f" 計算合計: {calc_sum} 円")
-		print(f" 確定総額: {abs(int(t['total_amount_jpy']))} 円 ({'支出' if t['total_amount_jpy'] < 0 else '収入'})")
+		if t['tax_adjustment_jpy']:
+			print(f" 税・端数調整: {t['tax_adjustment_jpy']:+d} 円")
+		print(f" 確定総額: {abs(int(t['total_amount_jpy']))} 円 ({'収入' if t['total_amount_jpy'] < 0 else '支出'})")
 
 		# 決済
 		print("\n [決済内訳]")
-		cols_p = [("財布", 32, 'left'), ("金額", 10, 'right'), ("種別", 6, 'center'), ("備考", 14, 'left')]
+		cols_p = [("財布", 32, 'left'), ("金額", 10, 'right'), ("種別", 6, 'center'), ("備考", 20, 'left')]
 		self._print_header(cols_p)
 
 		cur.execute("""
@@ -574,17 +1013,49 @@ class ReportManager:
 		for p in cur.fetchall():
 			io_type = "収入" if p['amount'] > 0 else "支出"
 			notes = []
+			# payment_type: MAIN/SUB/INDEPENDENT
+			ptype_map = {'MAIN':'本', 'SUB':'付随', 'INDEPENDENT':'独立'}
+			notes.append(ptype_map.get(p['payment_type'], '本'))
 			if p['expiry_at']: notes.append(f"限{format_serial(p['expiry_at'], '%y/%m/%d')}")
 			if p['usage_restriction']: notes.append(p['usage_restriction'])
+			if p['note']: notes.append(p['note'])
 			note_str = " ".join(notes)
 
 			self._print_row([
 				(p['wallet_name'], 32, 'left'),
 				(f"{abs(int(p['amount']))}", 10, 'right'),
 				(io_type, 6, 'center'),
-				(note_str, 14, 'left')
+				(note_str, 20, 'left')
 			])
 		print("")
+
+		# レシート画像 (t_transaction_images)
+		cur.execute("""
+			SELECT * FROM t_transaction_images
+			WHERE transaction_id=? ORDER BY display_order, id
+		""", (trans_id,))
+		images = cur.fetchall()
+		print(" [レシート画像]")
+		if images:
+			for img in images:
+				cap = format_serial(img['captured_at'], "%y/%m/%d") if img['captured_at'] else "---"
+				note = f" ({img['note']})" if img['note'] else ""
+				print(f"  {img['display_order']}. {img['file_name']} {cap}{note}")
+		else:
+			print("  なし")
+		if ask_yes_no("画像を追加しますか？ (y/N)"):
+			fname = get_input("ファイル名/パス")
+			disp_in = get_input("表示順 [def:続き]", required=False, cast_func=int)
+			disp = disp_in if disp_in else (max(i['display_order'] for i in images) + 1 if images else 1)
+			cap_in = get_input("撮影日 YYYYMMDD (Enter=今日)", required=False)
+			captured_at = parse_date_input(cap_in) if cap_in else datetime_to_serial(datetime.datetime.now())
+			note = get_input("メモ (裏面など)", required=False)
+			cur.execute("""
+				INSERT INTO t_transaction_images (transaction_id, file_name, display_order, captured_at, note)
+				VALUES (?, ?, ?, ?, ?)
+			""", (trans_id, fname, disp, captured_at, note))
+			self.db.conn.commit()
+			print("画像情報を登録しました。")
 
 	def show_recent_transactions(self):
 		now = datetime.datetime.now()
@@ -852,13 +1323,14 @@ class TransactionManager:
 			cat_sel = get_input("選択", cast_func=str).lower()
 
 			# 判定用フラグ
-			f_type_map = {'u':'UNIVERSAL', 'm':'MEASURED', 'p':'PROCESSED', 'o':'OUT_EAT'}
+			f_type_map = {'u':'UNIVERSAL', 'm':'MEASURED', 'p':'PROCESSED', 'o':'OUT_EAT',
+						'a':'ADJUSTMENT', 'x':'NONE'}
 			final_food_type = f_type_map.get(cat_sel)
 			final_category_id = int(cat_sel) if cat_sel.isdigit() else None
 			final_food_id = None
 
 			# 3. 食品カテゴリの場合のみ、食品マスタ(食品名)との紐付けループ
-			if final_food_type:
+			if final_food_type in table_map:
 				search_query = item_name_receipt
 				while True:
 					# 指定された種別のテーブルのみを検索
@@ -910,6 +1382,16 @@ class TransactionManager:
 			content_amt = get_input("内容量(g等) [def:空]", required=False, cast_func=float)
 			origin = get_input("産地 [def:空]", required=False)
 
+			# 中古・評価 (t_transaction_details の is_used, condition_rank, estimated_new_price, reliability_level)
+			is_used, cond_rank, est_price, rel_level = 0, None, None, None
+			if ask_yes_no("中古品ですか？ (y/N)"):
+				is_used = 1
+				r_in = get_input("状態ランク (A/B/C/D/J)", required=False)
+				cond_rank = r_in.strip().upper() if r_in and r_in.strip().upper() in ('A','B','C','D','J') else None
+				est_price = get_input("新品時価格(円)", required=False, cast_func=float)
+				rel_in = get_input("情報信頼度 (1-3)", required=False, cast_func=int)
+				rel_level = rel_in if rel_in in (1, 2, 3) else None
+
 			# 在庫情報の処理
 			dest = "EAT_NOW"
 			if final_food_type == 'OUT_EAT':
@@ -945,32 +1427,46 @@ class TransactionManager:
 				'limit_type': limit_type,
 				'discount': discount,
 				'content': content_amt,
-				'origin': origin
+				'origin': origin,
+				'is_used': is_used,
+				'cond': cond_rank,
+				'est': est_price,
+				'rel': rel_level
 			})
 			# 合計計算 (割引を考慮)
 			line_gross = (price * qty) - discount
 			if line_gross < 0: line_gross = 0
 			item_total += int(line_gross * (1 + tax_rate))
 
+		# 端数調整 (t_transactions.tax_adjustment_jpy: 基本切り捨てに対する1円単位の調整)
+		tax_adj = get_input("税・端数調整額(円, +−) [def:0]", required=False, cast_func=int) or 0
+		final_total = item_total + tax_adj
+
 		# --- D. 保存処理 ---
-		cur.execute("INSERT INTO t_transactions (branch_id, transaction_at, total_amount_jpy, is_public) VALUES (?, ?, ?, ?)", (branch_id, tx_date_serial, item_total, is_public))
+		cur.execute("""
+			INSERT INTO t_transactions (branch_id, transaction_at, total_amount_jpy, is_public, tax_adjustment_jpy)
+			VALUES (?, ?, ?, ?, ?)
+		""", (branch_id, tx_date_serial, final_total, is_public, tax_adj))
 		trans_id = cur.lastrowid
 		for d in details:
 			cur.execute("""
 				INSERT INTO t_transaction_details
-				(transaction_id, item_name_receipt, food_id, food_type, category_id, unit_price_ex_tax, quantity, tax_rate, destination, limit_date, limit_type, discount_amount, content_amount_per_unit, origin_area)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			""", (trans_id, d['item_name_receipt'], d['food_id'], d['food_type'], d['category_id'], d['price'], d['qty'], d['tax'], d['dest'], d['limit_date'], d['limit_type'], d['discount'], d['content'], d['origin']))
+				(transaction_id, item_name_receipt, food_id, food_type, category_id, unit_price_ex_tax, quantity, tax_rate, destination, limit_date, limit_type, discount_amount, content_amount_per_unit, origin_area, is_used, condition_rank, estimated_new_price, reliability_level)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			""", (trans_id, d['item_name_receipt'], d['food_id'], d['food_type'], d['category_id'], d['price'], d['qty'], d['tax'], d['dest'], d['limit_date'], d['limit_type'], d['discount'], d['content'], d['origin'], d['is_used'], d['cond'], d['est'], d['rel']))
 
 			# 在庫(食品のみ)
 			if d['dest'] in ['FRIDGE', 'FREEZER', 'PANTRY']:
 				cur.execute("""
-					INSERT INTO t_inventory (detail_id, current_quantity, updated_at)
-					VALUES (?, ?, ?)
-				""", (cur.lastrowid, d['qty'], tx_date_serial))
+					INSERT INTO t_inventory (detail_id, current_quantity, updated_at, expiration_type)
+					VALUES (?, ?, ?, ?)
+				""", (cur.lastrowid, d['qty'], tx_date_serial, 'ACTUAL' if d['limit_date'] else 'ESTIMATE'))
 
 		# D. 決済処理
-		print(f"\n合計金額: {item_total}円")
+		if tax_adj:
+			print(f"\n合計金額: {item_total}円 (調整{tax_adj:+d}円 → 確定 {final_total}円)")
+		else:
+			print(f"\n合計金額: {final_total}円")
 
 		# 決済ロジック（財布選択・限定マネー消費）を起動
 		self.handle_payment(trans_id)
@@ -1039,6 +1535,11 @@ class TransactionManager:
 		cur = self.db.cursor
 		print("\n=== 決済・資金移動入力 ===")
 
+		# 還元計算の期間判定に使う取引日時
+		cur.execute("SELECT transaction_at FROM t_transactions WHERE id=?", (trans_id,))
+		row = cur.fetchone()
+		trans_at = row['transaction_at'] if row else datetime_to_serial(datetime.datetime.now())
+
 		while True:
 			# 1. 財布選択
 			wallets = self.master_mgr.get_wallets_with_currency()
@@ -1091,13 +1592,15 @@ class TransactionManager:
 				if move > 0:
 					# 制限付き資産はお金を減る方に動かし、制限付き負債はお金を増やす方に動かす
 					move = move if total < 0 else -move
-					# 新しい移動レコードの作成 (t_payments)
+					# 新しい移動レコードの作成 (t_payments) ※相殺は商品代金扱い(MAIN)
 					cur.execute("""
-						INSERT INTO t_payments (transaction_id, wallet_id, amount, remaining_amount, expiry_at, usage_restriction)
-						VALUES (?, ?, ?, ?, ?, ?)
+						INSERT INTO t_payments (transaction_id, wallet_id, amount, remaining_amount, expiry_at, usage_restriction, payment_type)
+						VALUES (?, ?, ?, ?, ?, ?, 'MAIN')
 					""", (trans_id, wallet_id, move, total + move, exp, restr))
 					new_pay_id = cur.lastrowid
 					self.update_balance_snapshot(wallet_id, move, new_pay_id, exp, restr)
+					# 支出であれば還元権利を評価
+					self.grant_rewards(trans_id, new_pay_id, wallet_id, move, trans_at)
 					# 今回の移動総額から相殺分を差し引く
 					current_move_amt -= move
 
@@ -1106,20 +1609,168 @@ class TransactionManager:
 			if abs(current_move_amt) > 0.0001:
 				new_exp, new_restr, rem_val = None, None, 0
 
-				if get_input(f" {abs(current_move_amt)}{unit} を期間限定または用途制限のお金にしますか？ (y/n)", required=False).lower() == 'y':
+				if ask_yes_no(f" {abs(current_move_amt)}{unit} を期間限定または用途制限のお金にしますか？ (y/N)"):
 					new_exp_in = get_input("  期限YYYYMMDD (任意)", required=False)
 					new_exp = parse_date_input(new_exp_in) if new_exp_in else None
 					new_restr = get_input("  用途制限 (任意)", required=False)
 					rem_val = current_move_amt # 新規限定お金として残高を保持
 
+				# 資金移動の性質 (t_payments.payment_type)
+				print(" 種別: 1:MAIN(商品価格との相殺対象) 2:SUB(付随:ポイント付与等) 3:INDEPENDENT(独立:給与等)")
+				pt_in = get_input(" 選択 [def:1]", required=False)
+				pay_type = {'2':'SUB', '3':'INDEPENDENT'}.get(pt_in, 'MAIN')
+				note = get_input(" 備考(note, 任意)", required=False)
+
 				# 移動レコードの作成
 				cur.execute("""
-					INSERT INTO t_payments (transaction_id, wallet_id, amount, remaining_amount, expiry_at, usage_restriction)
-					VALUES (?, ?, ?, ?, ?, ?)
-				""", (trans_id, wallet_id, current_move_amt, rem_val, new_exp, new_restr))
+					INSERT INTO t_payments (transaction_id, wallet_id, amount, remaining_amount, expiry_at, usage_restriction, note, payment_type)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+				""", (trans_id, wallet_id, current_move_amt, rem_val, new_exp, new_restr, note, pay_type))
 				new_pay_id = cur.lastrowid
 				self.update_balance_snapshot(wallet_id, current_move_amt, new_pay_id, new_exp, new_restr)
+				# 商品代金(MAIN)の支出であれば還元権利を評価
+				if pay_type == 'MAIN':
+					self.grant_rewards(trans_id, new_pay_id, wallet_id, current_move_amt, trans_at)
 		print("\n--- 全ての決済移動（Payment配列）の登録を完了しました ---")
+
+	# ==========================================
+	# 還元権利の自動評価 (t_reward_logs への記録)
+	# ==========================================
+
+	def grant_rewards(self, trans_id, payment_id, wallet_id, db_amount, trans_at):
+		"""
+		支出の資金移動 (amount < 0) に対し、適用可能な還元ルールを評価して
+		t_reward_logs に記録し、ポイントを t_payments (payment_type='SUB') として付与する。
+		"""
+		if db_amount is None or db_amount >= 0: return
+		spend = int(-db_amount)
+		if spend <= 0: return
+
+		cur = self.db.cursor
+		cur.execute("""
+			SELECT r.id, r.name, r.target_wallet_id, r.unit_amount, r.grant_amount,
+				r.period_type, r.period_start_day, r.max_times_per_period
+			FROM m_reward_rules r
+			JOIN m_reward_source_wallets s ON s.rule_id = r.id
+			WHERE s.source_wallet_id = ?
+			ORDER BY r.id
+		""", (wallet_id,))
+		rules = cur.fetchall()
+		if not rules: return
+
+		for rule in rules:
+			unit = int(rule['unit_amount']) if rule['unit_amount'] and int(rule['unit_amount']) > 0 else 200
+			grant = int(rule['grant_amount']) if rule['grant_amount'] and int(rule['grant_amount']) > 0 else 1
+			ptype = rule['period_type'] or 'TRANSACTION'
+			max_times = rule['max_times_per_period']
+
+			if ptype == 'TRANSACTION':
+				# 取引ごとの切り捨て計算 (例: 200円で1pt -> 198円なら0pt)
+				pts = (spend // unit) * grant
+				cur.execute("INSERT INTO t_reward_logs (payment_id, rule_id) VALUES (?, ?)", (payment_id, rule['id']))
+				print(f" [還元] {rule['name']}: {pts}pt")
+				self._grant_point_payment(trans_id, rule['target_wallet_id'], pts)
+			else:
+				# 期間累計 (MONTHLY/YEARLY)
+				s, e = self._get_rule_period(ptype, rule['period_start_day'], trans_at)
+				# 期間内の行使回数 (今回分は未記録なのでカウントに含まれない)
+				cur.execute("""
+					SELECT COUNT(*) FROM t_reward_logs rl
+					JOIN t_payments p ON rl.payment_id = p.id
+					JOIN t_transactions t ON p.transaction_id = t.id
+					WHERE rl.rule_id = ? AND p.wallet_id = ? AND p.amount < 0
+					AND t.transaction_at BETWEEN ? AND ?
+				""", (rule['id'], wallet_id, s, e))
+				log_cnt = cur.fetchone()[0]
+				if max_times and log_cnt >= max_times:
+					print(f" [還元] {rule['name']}: 期間内上限({max_times}回)に到達")
+					continue
+				# 期間内のログ済み支出合計 (今回分を除く)
+				cur.execute("""
+					SELECT COALESCE(SUM(-p.amount), 0) FROM t_reward_logs rl
+					JOIN t_payments p ON rl.payment_id = p.id
+					JOIN t_transactions t ON p.transaction_id = t.id
+					WHERE rl.rule_id = ? AND p.wallet_id = ? AND p.amount < 0
+					AND t.transaction_at BETWEEN ? AND ?
+				""", (rule['id'], wallet_id, s, e))
+				total_logged = int(cur.fetchone()[0])
+				# 行使ログを記録 (0pt含む。レコードがある＝ポイント発生)
+				cur.execute("INSERT INTO t_reward_logs (payment_id, rule_id) VALUES (?, ?)", (payment_id, rule['id']))
+				# 期間内の対象支出合計 (今回分を含む)
+				cur.execute("""
+					SELECT COALESCE(SUM(-p.amount), 0) FROM t_payments p
+					JOIN t_transactions t ON p.transaction_id = t.id
+					WHERE p.wallet_id = ? AND p.amount < 0 AND p.payment_type = 'MAIN'
+					AND t.transaction_at BETWEEN ? AND ?
+				""", (wallet_id, s, e))
+				total_all = int(cur.fetchone()[0])
+				# 累計の差分が今回の付与ポイント (繰り上がり分)
+				pts = (total_all // unit) * grant - (total_logged // unit) * grant
+				print(f" [還元] {rule['name']}: {pts}pt (期間累計 {total_all}円)")
+				self._grant_point_payment(trans_id, rule['target_wallet_id'], pts)
+
+	def _grant_point_payment(self, trans_id, target_wallet_id, pts):
+		"""付与ポイントを t_payments (SUB) として登録し残高スナップショットへ反映"""
+		if not pts or pts <= 0: return
+		cur = self.db.cursor
+		cur.execute("""
+			INSERT INTO t_payments (transaction_id, wallet_id, amount, remaining_amount, payment_type)
+			VALUES (?, ?, ?, ?, 'SUB')
+		""", (trans_id, target_wallet_id, pts, pts))
+		new_pid = cur.lastrowid
+		self.update_balance_snapshot(target_wallet_id, pts, new_pid, None, None)
+
+	def _month_shift(self, y, m, k):
+		"""年月をkヶ月ずらす"""
+		idx = y * 12 + (m - 1) + k
+		return idx // 12, idx % 12 + 1
+
+	def _month_day_clamped(self, y, m, d):
+		"""その月の日付 (月末を超える場合は月末にクランプ)"""
+		if m == 12: ny, nm = y + 1, 1
+		else: ny, nm = y, m + 1
+		last_day = (datetime.datetime(ny, nm, 1) - timedelta(days=1)).day
+		return datetime.datetime(y, m, min(d, last_day))
+
+	def _get_rule_period(self, ptype, start_day, ref_serial):
+		"""
+		還元ルールの集計期間 (start_serial, end_serial) を返す。
+		MONTHLY: period_start_day日〜翌月同日-1秒 (NULL/1は暦通り)
+		YEARLY: period_start_dayを3月1日からの累計日数として解釈 (NULLは暦年)
+		"""
+		ref = serial_to_datetime(ref_serial)
+
+		def bounds(s_dt, nxt_dt):
+			return datetime_to_serial(s_dt), datetime_to_serial(nxt_dt - timedelta(seconds=1))
+
+		if ptype == 'YEARLY':
+			if not start_day or start_day < 1:
+				return bounds(datetime.datetime(ref.year, 1, 1), datetime.datetime(ref.year + 1, 1, 1))
+			for k in (0, -1):
+				s = datetime.datetime(ref.year + k, 3, 1) + timedelta(days=start_day - 1)
+				if s <= ref:
+					nxt = datetime.datetime(ref.year + k + 1, 3, 1) + timedelta(days=start_day - 1)
+					return bounds(s, nxt)
+			s = datetime.datetime(ref.year - 1, 3, 1) + timedelta(days=start_day - 1)
+			nxt = datetime.datetime(ref.year, 3, 1) + timedelta(days=start_day - 1)
+			return bounds(s, nxt)
+
+		# MONTHLY
+		if not start_day or start_day < 2:
+			ny, nm = self._month_shift(ref.year, ref.month, 1)
+			return bounds(datetime.datetime(ref.year, ref.month, 1), datetime.datetime(ny, nm, 1))
+		for k in (0, -1):
+			y, m = self._month_shift(ref.year, ref.month, k)
+			s = self._month_day_clamped(y, m, start_day)
+			if s <= ref:
+				ny, nm = self._month_shift(y, m, 1)
+				nxt = self._month_day_clamped(ny, nm, start_day)
+				return bounds(s, nxt)
+		y, m = self._month_shift(ref.year, ref.month, -1)
+		s = self._month_day_clamped(y, m, start_day)
+		ny, nm = self._month_shift(y, m, 1)
+		nxt = self._month_day_clamped(ny, nm, start_day)
+		return bounds(s, nxt)
 
 	def _record_payment_and_usage(self, trans_id, wallet_id, db_amount, expiry):
 		"""標準的な支出の記録"""
@@ -1214,6 +1865,8 @@ class LifeManagerApp:
 			print(" 6. 月指定で栄養素 (日別リスト)")
 			print(" 7. 直近1年の栄養素 (月別平均)")
 			print(" 8. 資産・在庫レポート")
+			print(" [マスタ]")
+			print(" 9. マスタ管理 (通貨/財布/食品/カテゴリ/還元)")
 			print(" q. 終了")
 
 			c = input("選択 > ").strip().lower()
@@ -1227,9 +1880,40 @@ class LifeManagerApp:
 			elif c == '8':
 				self.reporter.show_wallets()
 				self.reporter.show_inventory()
+			elif c == '9': self.master_menu()
 			elif c == 'q':
 				self.db.close()
 				break
+
+	def master_menu(self):
+		m = self.master
+		while True:
+			print("\n--- マスタ管理 ---")
+			print(" 1. 通貨登録 (m_currencies)")
+			print(" 2. 通貨・レート一覧 (m_currencies/t_currency_rates)")
+			print(" 3. 為替レート登録 (t_currency_rates)")
+			print(" 4. 財布登録 (m_wallets)")
+			print(" 5. 財布廃止 (closed_at)")
+			print(" 6. カテゴリ登録 (m_categories)")
+			print(" 7. 食品マスタ登録/編集 (栄養素・味覚含む)")
+			print(" 8. 還元ルール登録 (m_reward_rules)")
+			print(" 9. 還元ルール一覧 (m_reward_source_wallets)")
+			print(" 10. 還元ログ一覧 (t_reward_logs)")
+			print(" 11. サンプルデータ投入 (init_setup_sample.sql)")
+			print(" Enter: 戻る")
+			c = input("選択 > ").strip()
+			if not c: break
+			if c == '1': m.register_currency()
+			elif c == '2': m.show_currencies()
+			elif c == '3': m.register_currency_rate()
+			elif c == '4': m.register_wallet()
+			elif c == '5': m.close_wallet()
+			elif c == '6': m.register_category()
+			elif c == '7': m.register_or_edit_food_master()
+			elif c == '8': m.register_reward_rule()
+			elif c == '9': m.show_reward_rules()
+			elif c == '10': m.show_reward_logs()
+			elif c == '11': self.db.load_sample_data()
 
 if __name__ == "__main__":
 	LifeManagerApp().run()
