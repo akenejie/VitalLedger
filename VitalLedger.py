@@ -156,6 +156,62 @@ def print_row(cols):
 	print(" | ".join(line_parts))
 
 # ==========================================
+# 導出関数 (保存せず計算で求める値の算出ロジック)
+# ==========================================
+
+def month_shift(y, m, k):
+	"""年月をkヶ月ずらす"""
+	idx = y * 12 + (m - 1) + k
+	return idx // 12, idx % 12 + 1
+
+def month_day_clamped(y, m, d):
+	"""その月の日付 (月末を超える場合は月末にクランプ)"""
+	if m == 12: ny, nm = y + 1, 1
+	else: ny, nm = y, m + 1
+	last_day = (datetime.datetime(ny, nm, 1) - timedelta(days=1)).day
+	return datetime.datetime(y, m, min(d, last_day))
+
+def get_rule_period(ptype, start_day, ref_serial):
+	"""
+	還元ルールの集計期間 (start_serial, end_serial) を返す。
+	MONTHLY: period_start_day日〜翌月同日-1秒 (NULL/1は暦通り)
+	YEARLY: period_start_dayを3月1日からの累計日数として解釈 (NULLは暦年)
+	"""
+	ref = serial_to_datetime(ref_serial)
+
+	def bounds(s_dt, nxt_dt):
+		return datetime_to_serial(s_dt), datetime_to_serial(nxt_dt - timedelta(seconds=1))
+
+	if ptype == 'YEARLY':
+		if not start_day or start_day < 1:
+			return bounds(datetime.datetime(ref.year, 1, 1), datetime.datetime(ref.year + 1, 1, 1))
+		for k in (0, -1):
+			s = datetime.datetime(ref.year + k, 3, 1) + timedelta(days=start_day - 1)
+			if s <= ref:
+				nxt = datetime.datetime(ref.year + k + 1, 3, 1) + timedelta(days=start_day - 1)
+				return bounds(s, nxt)
+		s = datetime.datetime(ref.year - 1, 3, 1) + timedelta(days=start_day - 1)
+		nxt = datetime.datetime(ref.year, 3, 1) + timedelta(days=start_day - 1)
+		return bounds(s, nxt)
+
+	# MONTHLY
+	if not start_day or start_day < 2:
+		ny, nm = month_shift(ref.year, ref.month, 1)
+		return bounds(datetime.datetime(ref.year, ref.month, 1), datetime.datetime(ny, nm, 1))
+	for k in (0, -1):
+		y, m = month_shift(ref.year, ref.month, k)
+		s = month_day_clamped(y, m, start_day)
+		if s <= ref:
+			ny, nm = month_shift(y, m, 1)
+			nxt = month_day_clamped(ny, nm, start_day)
+			return bounds(s, nxt)
+	y, m = month_shift(ref.year, ref.month, -1)
+	s = month_day_clamped(y, m, start_day)
+	ny, nm = month_shift(y, m, 1)
+	nxt = month_day_clamped(ny, nm, start_day)
+	return bounds(s, nxt)
+
+# ==========================================
 # 1. データベース管理クラス
 # ==========================================
 class Database:
@@ -193,20 +249,36 @@ class Database:
 			sys.exit(1)
 
 	def load_sample_data(self):
-		"""init_setup_sample.sql の初期設定データを読み込む"""
+		"""init_setup_sample.sql の初期設定データを読み込む (失敗時は全て取り消す)"""
 		if not os.path.exists(SAMPLE_SQL_FILE):
 			print(f"[Error] {SAMPLE_SQL_FILE} が見つかりません。")
 			return
 		try:
 			with open(SAMPLE_SQL_FILE, 'r', encoding='utf-8') as f:
-				self.cursor.executescript(f.read())
-			self.conn.commit()
+				script = f.read()
+			# BEGIN〜COMMITで括り、途中の制約違反時は部分的な投入を防ぐ
+			self.cursor.executescript("BEGIN;\n" + script + "\nCOMMIT;")
 			print("サンプルデータの読み込み完了。")
 		except Exception as e:
 			print(f"サンプルデータ読み込みエラー (重複等): {e}")
-			self.conn.rollback()
+			try:
+				self.conn.rollback()
+				print("サンプルデータの投入を取り消しました (全て未適用)。")
+			except Exception:
+				pass
 
 	def ensure_snapshot_tables(self):
+		"""旧DBのマイグレーション + インデックス/トリガーの保証"""
+		self._ensure_wallet_balances()
+		self._ensure_indexes()
+		self._ensure_triggers()
+
+	def _table_columns(self, table):
+		cur = self.conn.cursor()
+		cur.execute(f"PRAGMA table_info({table})")
+		return [info[1] for info in cur.fetchall()]
+
+	def _ensure_wallet_balances(self):
 		try:
 			# init_table.sql の定義と同一スキーマ
 			self.cursor.execute("""
@@ -222,46 +294,104 @@ class Database:
 			""")
 			self.conn.commit()
 
-			# --- 追加: 旧残高スナップショットの移行 (Migration) ---
+			# --- 旧残高スナップショットの移行 (Migration) ---
 			cur = self.conn.cursor()
-			# 再構築中は外部キー検証を一時無効化
-			cur.execute("PRAGMA foreign_keys = OFF")
-			cur.execute("PRAGMA table_info(t_wallet_balances)")
-			cols = [info[1] for info in cur.fetchall()]
-			if cols and 'origin_payment_id' not in cols:
-				print("DB Update: t_wallet_balances に origin_payment_id を追加します")
-				cur.execute("ALTER TABLE t_wallet_balances ADD COLUMN origin_payment_id INTEGER")
-			if cols and 'id' not in cols:
-				print("DB Update: t_wallet_balances を新スキーマへ再構築します")
-				cur.execute("""
-					CREATE TABLE t_wallet_balances_new (
-						id INTEGER PRIMARY KEY AUTOINCREMENT,
-						wallet_id INTEGER NOT NULL,
-						origin_payment_id INTEGER,
-						current_amount INTEGER NOT NULL DEFAULT 0,
-						updated_at REAL NOT NULL,
-						FOREIGN KEY (wallet_id) REFERENCES m_wallets(id),
-						FOREIGN KEY (origin_payment_id) REFERENCES t_payments(id)
-					)
-				""")
-				cur.execute("""
-					INSERT INTO t_wallet_balances_new (wallet_id, origin_payment_id, current_amount, updated_at)
-					SELECT wallet_id, origin_payment_id, current_amount, COALESCE(updated_at, 0) FROM t_wallet_balances
-				""")
-				cur.execute("DROP TABLE t_wallet_balances")
-				cur.execute("ALTER TABLE t_wallet_balances_new RENAME TO t_wallet_balances")
-			cur.execute("PRAGMA foreign_keys = ON")
+			cols = self._table_columns("t_wallet_balances")
+			if cols and ('origin_payment_id' not in cols or 'id' not in cols):
+				# 再構築中は外部キー検証を一時無効化
+				cur.execute("PRAGMA foreign_keys = OFF")
+				if 'origin_payment_id' not in cols:
+					print("DB Update: t_wallet_balances に origin_payment_id を追加します")
+					cur.execute("ALTER TABLE t_wallet_balances ADD COLUMN origin_payment_id INTEGER")
+				if 'id' not in cols:
+					print("DB Update: t_wallet_balances を新スキーマへ再構築します")
+					cur.execute("""
+						CREATE TABLE t_wallet_balances_new (
+							id INTEGER PRIMARY KEY AUTOINCREMENT,
+							wallet_id INTEGER NOT NULL,
+							origin_payment_id INTEGER,
+							current_amount INTEGER NOT NULL DEFAULT 0,
+							updated_at REAL NOT NULL,
+							FOREIGN KEY (wallet_id) REFERENCES m_wallets(id),
+							FOREIGN KEY (origin_payment_id) REFERENCES t_payments(id)
+						)
+					""")
+					cur.execute("""
+						INSERT INTO t_wallet_balances_new (wallet_id, origin_payment_id, current_amount, updated_at)
+						SELECT wallet_id, origin_payment_id, current_amount, COALESCE(updated_at, 0) FROM t_wallet_balances
+					""")
+					cur.execute("DROP TABLE t_wallet_balances")
+					cur.execute("ALTER TABLE t_wallet_balances_new RENAME TO t_wallet_balances")
+				cur.execute("PRAGMA foreign_keys = ON")
+				self.conn.commit()
+		except Exception as e:
+			print(f"マイグレーション警告 (t_wallet_balances): {e}")
 
-			# --- 追加: 在庫テーブルへの列追加 (Migration) ---
-			cur.execute("PRAGMA table_info(t_inventory)")
-			cols = [info[1] for info in cur.fetchall()]
-			if 'expiration_type' not in cols:
-				print("DB Update: t_inventory に expiration_type を追加します")
-				cur.execute("ALTER TABLE t_inventory ADD COLUMN expiration_type TEXT DEFAULT 'ESTIMATE'")
-
+	def _ensure_indexes(self):
+		try:
+			cur = self.conn.cursor()
+			# init_table.sql のインデックス定義と同一 (旧DBにも適用)
+			for sql in [
+				"CREATE INDEX IF NOT EXISTS idx_transactions_at       ON t_transactions(transaction_at)",
+				"CREATE INDEX IF NOT EXISTS idx_details_transaction   ON t_transaction_details(transaction_id)",
+				"CREATE INDEX IF NOT EXISTS idx_details_food          ON t_transaction_details(food_type, food_id)",
+				"CREATE INDEX IF NOT EXISTS idx_images_transaction    ON t_transaction_images(transaction_id)",
+				"CREATE INDEX IF NOT EXISTS idx_payments_transaction  ON t_payments(transaction_id)",
+				"CREATE INDEX IF NOT EXISTS idx_payments_wallet       ON t_payments(wallet_id)",
+				"CREATE INDEX IF NOT EXISTS idx_rates_currency        ON t_currency_rates(currency_id, effective_at)",
+				"CREATE INDEX IF NOT EXISTS idx_wallets_currency      ON m_wallets(currency_id)",
+				"CREATE INDEX IF NOT EXISTS idx_branches_brand        ON m_store_branches(brand_id)",
+				"CREATE INDEX IF NOT EXISTS idx_inventory_detail      ON t_inventory(detail_id)",
+				"CREATE INDEX IF NOT EXISTS idx_meal_details_meal     ON t_meal_details(meal_id)",
+				"CREATE INDEX IF NOT EXISTS idx_meal_details_detail   ON t_meal_details(detail_id)",
+				"CREATE INDEX IF NOT EXISTS idx_meal_details_inventory ON t_meal_details(inventory_id)",
+				"CREATE INDEX IF NOT EXISTS idx_reward_logs_payment   ON t_reward_logs(payment_id)",
+				"CREATE INDEX IF NOT EXISTS idx_reward_logs_rule      ON t_reward_logs(rule_id)",
+				"CREATE INDEX IF NOT EXISTS idx_reward_sources_wallet ON m_reward_source_wallets(source_wallet_id)",
+				# 一意制約 (同一起源の残高・同一行使ログの重複を禁止)
+				"CREATE UNIQUE INDEX IF NOT EXISTS uq_wallet_balances_normal ON t_wallet_balances(wallet_id) WHERE origin_payment_id IS NULL",
+				"CREATE UNIQUE INDEX IF NOT EXISTS uq_wallet_balances_origin ON t_wallet_balances(wallet_id, origin_payment_id) WHERE origin_payment_id IS NOT NULL",
+				"CREATE UNIQUE INDEX IF NOT EXISTS uq_reward_logs_payment_rule ON t_reward_logs(payment_id, rule_id)",
+			]:
+				try:
+					cur.execute(sql)
+				except sqlite3.DatabaseError as e:
+					# 旧データに重複がある場合は一意インデックス作成に失敗しうる
+					print(f"インデックス警告: {e}")
 			self.conn.commit()
 		except Exception as e:
-			print(f"マイグレーション警告: {e}")
+			print(f"マイグレーション警告 (インデックス): {e}")
+
+	def _ensure_triggers(self):
+		try:
+			cur = self.conn.cursor()
+			# food_type と food_id の整合 (ポリモーフィック外部キーの強制)
+			#   1. 食品系なら food_id 必須、NONE/ADJUSTMENT/NULL なら禁止
+			#   2. 参照先テーブル (UNIVERSAL→m_foods_universal / MEASURED→m_foods_measured
+			#      / PROCESSED・OUT_EAT→m_foods_processed) に food_id が実在すること
+			when_clause = """
+				WHEN (NEW.food_type IN ('UNIVERSAL','MEASURED','PROCESSED','OUT_EAT') AND NEW.food_id IS NULL)
+					OR (NEW.food_type IS NULL AND NEW.food_id IS NOT NULL)
+					OR (NEW.food_type IN ('NONE','ADJUSTMENT') AND NEW.food_id IS NOT NULL)
+					OR (NEW.food_type = 'UNIVERSAL' AND NOT EXISTS (SELECT 1 FROM m_foods_universal WHERE id = NEW.food_id))
+					OR (NEW.food_type = 'MEASURED' AND NOT EXISTS (SELECT 1 FROM m_foods_measured WHERE id = NEW.food_id))
+					OR (NEW.food_type IN ('PROCESSED','OUT_EAT') AND NOT EXISTS (SELECT 1 FROM m_foods_processed WHERE id = NEW.food_id))
+			"""
+			for name, event in [("trg_details_food_link_ins", "INSERT"), ("trg_details_food_link_upd", "UPDATE")]:
+				# 旧定義が残らないよう DROP 後に作り直す (定義更新への追従)
+				cur.execute(f"DROP TRIGGER IF EXISTS {name}")
+				cur.execute(f"""
+					CREATE TRIGGER {name}
+					BEFORE {event} ON t_transaction_details
+					FOR EACH ROW
+					{when_clause}
+					BEGIN
+						SELECT RAISE(ABORT, 'food_typeとfood_idの組み合わせが不正、またはfood_idが存在しません');
+					END;
+				""")
+			self.conn.commit()
+		except Exception as e:
+			print(f"マイグレーション警告 (トリガー): {e}")
 
 	def close(self):
 		if self.conn: self.conn.close()
@@ -711,12 +841,60 @@ class MasterManager:
 			print(f"    還元先: {r['target_name']} / {r['unit_amount']}円→{r['grant_amount']}pt / {r['period_type']}{psd}{mtp}")
 			print(f"    対象財布: {sources}")
 
+	def _derive_granted_points(self, rule_id, rule, wallet_id, payment_id, amount, trans_at):
+		"""行使ログ1件あたりの付与ポイントを台帳から導出する (granted_points列は保持しないため)。
+		確定時 (_calc_grant_points) と同一の式を、その時点までの行使ログに限定して再現する。"""
+		spend = int(-amount) if amount is not None and amount < 0 else 0
+		return self._calc_grant_points(rule_id, rule, wallet_id, spend, trans_at, payment_id=payment_id)
+
+	def _calc_grant_points(self, rule_id, rule, wallet_id, spend, trans_at, payment_id=None):
+		"""行使する支払いに対して発生するポイント数を導出する。
+		累計の基準は t_reward_logs に紐付いた支払いのみ (未行使の支払いは累計に含まれない)。
+		payment_id=None: 行使前のプレビュー (行使ログ未記録の支払い)
+		payment_id指定 : 確定済みの行使ログから当時の付与ptを復元"""
+		unit = int(rule['unit_amount']) if rule['unit_amount'] and int(rule['unit_amount']) > 0 else 200
+		grant = int(rule['grant_amount']) if rule['grant_amount'] and int(rule['grant_amount']) > 0 else 1
+		ptype = rule['period_type'] or 'TRANSACTION'
+		cur = self.db.cursor
+		if ptype == 'TRANSACTION':
+			# 取引ごとの切り捨て計算 (例: 200円で1pt -> 198円なら0pt)
+			if spend is None or spend <= 0: return 0
+			return (spend // unit) * grant
+		if trans_at is None: return 0
+		s, e = get_rule_period(ptype, rule['period_start_day'], trans_at)
+
+		def logged_sum(cmp_op=None, bound=None):
+			# このルールが行使された (ログの付いた) 支払いの期間内累計
+			q = """
+				SELECT COALESCE(SUM(-p.amount), 0) FROM t_reward_logs rl
+				JOIN t_payments p ON rl.payment_id = p.id
+				JOIN t_transactions t ON p.transaction_id = t.id
+				WHERE rl.rule_id = ? AND p.wallet_id = ? AND p.amount < 0
+				AND t.transaction_at BETWEEN ? AND ?
+			"""
+			params = [rule_id, wallet_id, s, e]
+			if cmp_op:
+				q += f" AND p.id {cmp_op} ?"
+				params.append(bound)
+			cur.execute(q, params)
+			return int(cur.fetchone()[0])
+
+		if payment_id is None:
+			# プレビュー: 既行使ぶんの累計 + 今回 (今回のログは未記録なので id 束縛は不要)
+			cum_excl = logged_sum()
+			return ((cum_excl + spend) // unit) * grant - (cum_excl // unit) * grant
+		# 復元: 今回を含む累計 - 今回を除く累計
+		cum_excl = logged_sum("<", payment_id)
+		cum_incl = logged_sum("<=", payment_id)
+		return (cum_incl // unit) * grant - (cum_excl // unit) * grant
+
 	def show_reward_logs(self):
-		"""t_reward_logs (payment_id, rule_id) を直近50件表示"""
+		"""t_reward_logs (payment_id, rule_id) を直近50件表示 (付与ptは台帳から導出)"""
 		cur = self.db.cursor
 		cur.execute("""
 			SELECT rl.id, rl.payment_id, rl.rule_id, r.name AS rule_name,
-				p.amount, t.transaction_at
+				r.unit_amount, r.grant_amount, r.period_type, r.period_start_day,
+				p.amount, p.wallet_id, t.transaction_at
 			FROM t_reward_logs rl
 			JOIN m_reward_rules r ON rl.rule_id = r.id
 			JOIN t_payments p ON rl.payment_id = p.id
@@ -728,11 +906,15 @@ class MasterManager:
 		if not rows:
 			print("ログがありません。")
 			return
-		cols = [("ID", 5, 'left'), ("日時", 17, 'left'), ("ルール", 32, 'left'), ("支払額", 10, 'right')]
+		cols = [("ID", 5, 'left'), ("日時", 17, 'left'), ("ルール", 32, 'left'), ("支払額", 10, 'right'), ("付与pt", 7, 'right')]
 		print_header(cols)
 		for r in rows:
 			d = format_serial(r['transaction_at'], "%Y/%m/%d %H:%M") if r['transaction_at'] else "---"
-			print_row([(str(r['id']), 5, 'left'), (d, 17, 'left'), (r['rule_name'], 32, 'left'), (str(r['amount']), 10, 'right')])
+			pts = self._derive_granted_points(r['rule_id'], r, r['wallet_id'], r['payment_id'], r['amount'], r['transaction_at'])
+			print_row([
+				(str(r['id']), 5, 'left'), (d, 17, 'left'), (r['rule_name'], 32, 'left'),
+				(str(r['amount']), 10, 'right'), (str(pts), 7, 'right')
+			])
 
 # ==========================================
 # 3. レポートマネージャ (完全版)
@@ -1351,6 +1533,8 @@ class TransactionManager:
 							break
 						elif ans == 'n' and not exact_match:
 							final_food_id = self.master_mgr.register_new_food_with_input(search_query, final_food_type)
+							if final_food_id is None:
+								continue  # 登録失敗 (重複等) → 再検索へ
 							break
 						elif ans == 's':
 							search_query = get_input("再検索名")
@@ -1359,6 +1543,8 @@ class TransactionManager:
 						ans = get_input("候補なし。n: 新規登録, s: 再検索", cast_func=str).lower()
 						if ans == 'n':
 							final_food_id = self.master_mgr.register_new_food_with_input(search_query, final_food_type)
+							if final_food_id is None:
+								continue  # 登録失敗 (重複等) → 再検索へ
 							break
 						else:
 							search_query = get_input("再検索名")
@@ -1455,12 +1641,12 @@ class TransactionManager:
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			""", (trans_id, d['item_name_receipt'], d['food_id'], d['food_type'], d['category_id'], d['price'], d['qty'], d['tax'], d['dest'], d['limit_date'], d['limit_type'], d['discount'], d['content'], d['origin'], d['is_used'], d['cond'], d['est'], d['rel']))
 
-			# 在庫(食品のみ)
+			# 在庫(食品のみ) ※期限の種別は t_transaction_details.limit_type/limit_date から導出
 			if d['dest'] in ['FRIDGE', 'FREEZER', 'PANTRY']:
 				cur.execute("""
-					INSERT INTO t_inventory (detail_id, current_quantity, updated_at, expiration_type)
-					VALUES (?, ?, ?, ?)
-				""", (cur.lastrowid, d['qty'], tx_date_serial, 'ACTUAL' if d['limit_date'] else 'ESTIMATE'))
+					INSERT INTO t_inventory (detail_id, current_quantity, updated_at)
+					VALUES (?, ?, ?)
+				""", (cur.lastrowid, d['qty'], tx_date_serial))
 
 		# D. 決済処理
 		if tax_adj:
@@ -1639,8 +1825,12 @@ class TransactionManager:
 
 	def grant_rewards(self, trans_id, payment_id, wallet_id, db_amount, trans_at):
 		"""
-		支出の資金移動 (amount < 0) に対し、適用可能な還元ルールを評価して
-		t_reward_logs に記録し、ポイントを t_payments (payment_type='SUB') として付与する。
+		支出の資金移動 (amount < 0) に対し、ユーザが行使した還元権利を選択してもらう。
+		※ 全て行使する前提ではない (クレカは1枚、提示したカードは選んだものだけ)。
+		- 候補ルールに付与見込ptを表示し、行使したものを番号選択してもらう
+		- 選択されたルールのみ t_reward_logs に記録 (提示しなかった権利は記録されない)
+		- ポイントは確定時に t_payments (payment_type='SUB') として付与
+		- 累計の基準は「行使ログの付いた支払い」のみ (未行使の支払いは累計に含まない)
 		"""
 		if db_amount is None or db_amount >= 0: return
 		spend = int(-db_amount)
@@ -1658,22 +1848,12 @@ class TransactionManager:
 		rules = cur.fetchall()
 		if not rules: return
 
+		# 候補の構築 (期間累計ルールで上限に到達しているものは選択肢から除外)
+		candidates = []
 		for rule in rules:
-			unit = int(rule['unit_amount']) if rule['unit_amount'] and int(rule['unit_amount']) > 0 else 200
-			grant = int(rule['grant_amount']) if rule['grant_amount'] and int(rule['grant_amount']) > 0 else 1
 			ptype = rule['period_type'] or 'TRANSACTION'
-			max_times = rule['max_times_per_period']
-
-			if ptype == 'TRANSACTION':
-				# 取引ごとの切り捨て計算 (例: 200円で1pt -> 198円なら0pt)
-				pts = (spend // unit) * grant
-				cur.execute("INSERT INTO t_reward_logs (payment_id, rule_id) VALUES (?, ?)", (payment_id, rule['id']))
-				print(f" [還元] {rule['name']}: {pts}pt")
-				self._grant_point_payment(trans_id, rule['target_wallet_id'], pts)
-			else:
-				# 期間累計 (MONTHLY/YEARLY)
-				s, e = self._get_rule_period(ptype, rule['period_start_day'], trans_at)
-				# 期間内の行使回数 (今回分は未記録なのでカウントに含まれない)
+			if ptype != 'TRANSACTION' and rule['max_times_per_period']:
+				s, e = get_rule_period(ptype, rule['period_start_day'], trans_at)
 				cur.execute("""
 					SELECT COUNT(*) FROM t_reward_logs rl
 					JOIN t_payments p ON rl.payment_id = p.id
@@ -1681,36 +1861,37 @@ class TransactionManager:
 					WHERE rl.rule_id = ? AND p.wallet_id = ? AND p.amount < 0
 					AND t.transaction_at BETWEEN ? AND ?
 				""", (rule['id'], wallet_id, s, e))
-				log_cnt = cur.fetchone()[0]
-				if max_times and log_cnt >= max_times:
-					print(f" [還元] {rule['name']}: 期間内上限({max_times}回)に到達")
+				if cur.fetchone()[0] >= rule['max_times_per_period']:
+					print(f" [還元] {rule['name']}: 期間内上限({rule['max_times_per_period']}回)に到達 (行使不可)")
 					continue
-				# 期間内のログ済み支出合計 (今回分を除く)
-				cur.execute("""
-					SELECT COALESCE(SUM(-p.amount), 0) FROM t_reward_logs rl
-					JOIN t_payments p ON rl.payment_id = p.id
-					JOIN t_transactions t ON p.transaction_id = t.id
-					WHERE rl.rule_id = ? AND p.wallet_id = ? AND p.amount < 0
-					AND t.transaction_at BETWEEN ? AND ?
-				""", (rule['id'], wallet_id, s, e))
-				total_logged = int(cur.fetchone()[0])
-				# 行使ログを記録 (0pt含む。レコードがある＝ポイント発生)
-				cur.execute("INSERT INTO t_reward_logs (payment_id, rule_id) VALUES (?, ?)", (payment_id, rule['id']))
-				# 期間内の対象支出合計 (今回分を含む)
-				cur.execute("""
-					SELECT COALESCE(SUM(-p.amount), 0) FROM t_payments p
-					JOIN t_transactions t ON p.transaction_id = t.id
-					WHERE p.wallet_id = ? AND p.amount < 0 AND p.payment_type = 'MAIN'
-					AND t.transaction_at BETWEEN ? AND ?
-				""", (wallet_id, s, e))
-				total_all = int(cur.fetchone()[0])
-				# 累計の差分が今回の付与ポイント (繰り上がり分)
-				pts = (total_all // unit) * grant - (total_logged // unit) * grant
-				print(f" [還元] {rule['name']}: {pts}pt (期間累計 {total_all}円)")
-				self._grant_point_payment(trans_id, rule['target_wallet_id'], pts)
+			pts = self.master_mgr._calc_grant_points(rule['id'], rule, wallet_id, spend, trans_at)
+			candidates.append((rule, pts))
+		if not candidates: return
 
-	def _grant_point_payment(self, trans_id, target_wallet_id, pts):
-		"""付与ポイントを t_payments (SUB) として登録し残高スナップショットへ反映"""
+		# 行使した権利を選択してもらう (提示しなかったカードは選ばない)
+		print(" [還元権利の行使] 行使したものの番号をカンマ区切りで入力 (Enter=行使しない)")
+		for i, (rule, pts) in enumerate(candidates):
+			print(f"  {i+1}: {rule['name']} (付与見込: {pts}pt)")
+		sel = get_input(" 選択", required=False, cast_func=str)
+		if not sel: return
+		picked = set()
+		for tok in sel.replace(",", " ").split():
+			if tok.isdigit() and 1 <= int(tok) <= len(candidates):
+				picked.add(int(tok))
+			else:
+				print(f"  無効な番号を無視しました: {tok}")
+
+		# 確定: 行使ログを記録 (0pt含む。199円など0ptの行使も累計の基準になる) してポイント付与
+		for i, (rule, pts) in enumerate(candidates):
+			if (i + 1) not in picked: continue
+			cur.execute("INSERT INTO t_reward_logs (payment_id, rule_id) VALUES (?, ?)", (payment_id, rule['id']))
+			print(f" [還元] {rule['name']}: {pts}pt")
+			self._grant_point_payment(trans_id, rule['target_wallet_id'], pts, trans_at)
+
+	def _grant_point_payment(self, trans_id, target_wallet_id, pts, trans_at):
+		"""付与ポイントを t_payments (SUB) として登録し残高スナップショットへ反映
+		※ 付与ポイントに期限を付けたい場合はアプリ側のポリシーとして
+		  t_payments.expiry_at を設定すれば良く、スキーマ変更は不要"""
 		if not pts or pts <= 0: return
 		cur = self.db.cursor
 		cur.execute("""
@@ -1719,58 +1900,6 @@ class TransactionManager:
 		""", (trans_id, target_wallet_id, pts, pts))
 		new_pid = cur.lastrowid
 		self.update_balance_snapshot(target_wallet_id, pts, new_pid, None, None)
-
-	def _month_shift(self, y, m, k):
-		"""年月をkヶ月ずらす"""
-		idx = y * 12 + (m - 1) + k
-		return idx // 12, idx % 12 + 1
-
-	def _month_day_clamped(self, y, m, d):
-		"""その月の日付 (月末を超える場合は月末にクランプ)"""
-		if m == 12: ny, nm = y + 1, 1
-		else: ny, nm = y, m + 1
-		last_day = (datetime.datetime(ny, nm, 1) - timedelta(days=1)).day
-		return datetime.datetime(y, m, min(d, last_day))
-
-	def _get_rule_period(self, ptype, start_day, ref_serial):
-		"""
-		還元ルールの集計期間 (start_serial, end_serial) を返す。
-		MONTHLY: period_start_day日〜翌月同日-1秒 (NULL/1は暦通り)
-		YEARLY: period_start_dayを3月1日からの累計日数として解釈 (NULLは暦年)
-		"""
-		ref = serial_to_datetime(ref_serial)
-
-		def bounds(s_dt, nxt_dt):
-			return datetime_to_serial(s_dt), datetime_to_serial(nxt_dt - timedelta(seconds=1))
-
-		if ptype == 'YEARLY':
-			if not start_day or start_day < 1:
-				return bounds(datetime.datetime(ref.year, 1, 1), datetime.datetime(ref.year + 1, 1, 1))
-			for k in (0, -1):
-				s = datetime.datetime(ref.year + k, 3, 1) + timedelta(days=start_day - 1)
-				if s <= ref:
-					nxt = datetime.datetime(ref.year + k + 1, 3, 1) + timedelta(days=start_day - 1)
-					return bounds(s, nxt)
-			s = datetime.datetime(ref.year - 1, 3, 1) + timedelta(days=start_day - 1)
-			nxt = datetime.datetime(ref.year, 3, 1) + timedelta(days=start_day - 1)
-			return bounds(s, nxt)
-
-		# MONTHLY
-		if not start_day or start_day < 2:
-			ny, nm = self._month_shift(ref.year, ref.month, 1)
-			return bounds(datetime.datetime(ref.year, ref.month, 1), datetime.datetime(ny, nm, 1))
-		for k in (0, -1):
-			y, m = self._month_shift(ref.year, ref.month, k)
-			s = self._month_day_clamped(y, m, start_day)
-			if s <= ref:
-				ny, nm = self._month_shift(y, m, 1)
-				nxt = self._month_day_clamped(ny, nm, start_day)
-				return bounds(s, nxt)
-		y, m = self._month_shift(ref.year, ref.month, -1)
-		s = self._month_day_clamped(y, m, start_day)
-		ny, nm = self._month_shift(y, m, 1)
-		nxt = self._month_day_clamped(ny, nm, start_day)
-		return bounds(s, nxt)
 
 	def _record_payment_and_usage(self, trans_id, wallet_id, db_amount, expiry):
 		"""標準的な支出の記録"""

@@ -100,7 +100,9 @@
 * **`t_reward_logs`**: 「ある支払いがトリガーとなり、あるルールが行使され、結果としてポイントが発生した」という事実のリンクテーブル。
 
 ## 📊 今後の展望
-* Python と LibreOffice Base をフロントエンドとして、Linux / Windows / macOS での操作に対応する。
+* Python と ~~LibreOffice Base~~ をフロントエンドとして、Linux / Windows / macOS での操作に対応する。
+
+	→ LibreOffice Baseは、ドキュメント仕様のメートル単位で記述するUIに納得がいかず、Kexiを試し、Kexiは純粋なSQLite3バックエンドと、フォーム、クエリ、レポートのフロントエンドが分離できずに納得がいかず、[Akexi](https://github.com/akenejie/akexi)というフォークを制作しました。ただし、特にWindowsではQt関連のファイル群を配置するのが大変なので、新しい統合データベース管理ツールを創るかもしれません。
 * 1年程度アケネＪが検証してデータベースの構造を修正する。
 * Android 用のフロントエンド（アプリ）を開発する。
 

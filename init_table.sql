@@ -177,9 +177,44 @@ CREATE TABLE t_transaction_details (
 	limit_type TEXT CHECK(limit_type IN ('CONSUMPTION', 'BEST_BEFORE')), -- CONSUMPTION: 消費期限、BEST_BEFORE: 賞味期限
 
 	FOREIGN KEY (transaction_id) REFERENCES t_transactions(id),
-	FOREIGN KEY (category_id) REFERENCES m_categories(id)
-	-- food_idへの外部キー制約は、参照先が動的に変わる（m_foods_universal(id), m_foods_measured(id), m_foods_processed(id)）ため、厳格に行う場合はTRIGGERを使用します。
+	FOREIGN KEY (category_id) REFERENCES m_categories(id),
+	-- food_idへの外部キー制約は、参照先が動的に変わる（m_foods_universal(id), m_foods_measured(id), m_foods_processed(id)）ため、下記TRIGGERで整合を強制する。
+
+	-- カテゴリと食品は排他（カテゴリがあるなら food_type は 'NONE'/NULL）
+	CHECK(category_id IS NULL OR food_type = 'NONE'),
+	-- 期限日と期限種別はセット（片方だけの入力を禁止）
+	CHECK((limit_date IS NULL) = (limit_type IS NULL))
 );
+
+-- food_type と food_id の整合（ポリモーフィック外部キーの強制）
+--   1. 食品系(UNIVERSAL/MEASURED/PROCESSED/OUT_EAT)なら food_id 必須、NONE/ADJUSTMENT/NULL なら food_id 禁止
+--   2. food_type に応じた参照先テーブルに food_id が実在すること
+--      (UNIVERSAL→m_foods_universal / MEASURED→m_foods_measured / PROCESSED・OUT_EAT→m_foods_processed)
+CREATE TRIGGER IF NOT EXISTS trg_details_food_link_ins
+BEFORE INSERT ON t_transaction_details
+FOR EACH ROW
+WHEN (new.food_type IN ('UNIVERSAL','MEASURED','PROCESSED','OUT_EAT') AND new.food_id IS NULL)
+  OR (new.food_type IS NULL AND new.food_id IS NOT NULL)
+  OR (new.food_type IN ('NONE','ADJUSTMENT') AND new.food_id IS NOT NULL)
+  OR (new.food_type = 'UNIVERSAL' AND NOT EXISTS (SELECT 1 FROM m_foods_universal WHERE id = new.food_id))
+  OR (new.food_type = 'MEASURED' AND NOT EXISTS (SELECT 1 FROM m_foods_measured WHERE id = new.food_id))
+  OR (new.food_type IN ('PROCESSED','OUT_EAT') AND NOT EXISTS (SELECT 1 FROM m_foods_processed WHERE id = new.food_id))
+BEGIN
+	SELECT RAISE(ABORT, 'food_typeとfood_idの組み合わせが不正、またはfood_idが存在しません');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_details_food_link_upd
+BEFORE UPDATE ON t_transaction_details
+FOR EACH ROW
+WHEN (new.food_type IN ('UNIVERSAL','MEASURED','PROCESSED','OUT_EAT') AND new.food_id IS NULL)
+  OR (new.food_type IS NULL AND new.food_id IS NOT NULL)
+  OR (new.food_type IN ('NONE','ADJUSTMENT') AND new.food_id IS NOT NULL)
+  OR (new.food_type = 'UNIVERSAL' AND NOT EXISTS (SELECT 1 FROM m_foods_universal WHERE id = new.food_id))
+  OR (new.food_type = 'MEASURED' AND NOT EXISTS (SELECT 1 FROM m_foods_measured WHERE id = new.food_id))
+  OR (new.food_type IN ('PROCESSED','OUT_EAT') AND NOT EXISTS (SELECT 1 FROM m_foods_processed WHERE id = new.food_id))
+BEGIN
+	SELECT RAISE(ABORT, 'food_typeとfood_idの組み合わせが不正、またはfood_idが存在しません');
+END;
 
 -- ==========================================
 -- IV. 資金フロー管理
@@ -266,6 +301,7 @@ CREATE TABLE t_meal_details (
 	--   LOSS: 腐らせた・廃棄（栄養計上しない）
 	consume_type TEXT CHECK(consume_type IN ('SELF', 'GIFT', 'LOSS')) DEFAULT 'SELF',
 	FOREIGN KEY (meal_id) REFERENCES t_meal_logs(id),
+	FOREIGN KEY (inventory_id) REFERENCES t_inventory(id),
 	FOREIGN KEY (detail_id) REFERENCES t_transaction_details(id)
 );
 
@@ -327,3 +363,36 @@ CREATE TABLE t_reward_logs (
 	FOREIGN KEY (payment_id) REFERENCES t_payments(id),
 	FOREIGN KEY (rule_id) REFERENCES m_reward_rules(id)
 );
+
+-- ==========================================
+-- VII. インデックス・一意制約（集計・参照の高速化と整合保証）
+-- ==========================================
+-- ※ SQLiteは外部キー列に自動インデックスを張らないため、頻用される参照・集計列に明示的に張る。
+
+CREATE INDEX IF NOT EXISTS idx_transactions_at       ON t_transactions(transaction_at);
+CREATE INDEX IF NOT EXISTS idx_details_transaction   ON t_transaction_details(transaction_id);
+CREATE INDEX IF NOT EXISTS idx_details_food          ON t_transaction_details(food_type, food_id);
+CREATE INDEX IF NOT EXISTS idx_images_transaction    ON t_transaction_images(transaction_id);
+CREATE INDEX IF NOT EXISTS idx_payments_transaction  ON t_payments(transaction_id);
+CREATE INDEX IF NOT EXISTS idx_payments_wallet       ON t_payments(wallet_id);
+CREATE INDEX IF NOT EXISTS idx_rates_currency        ON t_currency_rates(currency_id, effective_at);
+CREATE INDEX IF NOT EXISTS idx_wallets_currency      ON m_wallets(currency_id);
+CREATE INDEX IF NOT EXISTS idx_branches_brand        ON m_store_branches(brand_id);
+CREATE INDEX IF NOT EXISTS idx_inventory_detail      ON t_inventory(detail_id);
+CREATE INDEX IF NOT EXISTS idx_meal_details_meal     ON t_meal_details(meal_id);
+CREATE INDEX IF NOT EXISTS idx_meal_details_detail   ON t_meal_details(detail_id);
+CREATE INDEX IF NOT EXISTS idx_meal_details_inventory ON t_meal_details(inventory_id);
+CREATE INDEX IF NOT EXISTS idx_reward_logs_payment   ON t_reward_logs(payment_id);
+CREATE INDEX IF NOT EXISTS idx_reward_logs_rule      ON t_reward_logs(rule_id);
+CREATE INDEX IF NOT EXISTS idx_reward_sources_wallet ON m_reward_source_wallets(source_wallet_id);
+
+-- 同一財布に同一起源の残高行は1行のみ（origin=NULLの通常残高も各財布1行のみ）
+-- ※ SQLiteのUNIQUEはNULLを別値として数えるため、NULL専用の部分インデックスで保証する
+CREATE UNIQUE INDEX IF NOT EXISTS uq_wallet_balances_normal
+	ON t_wallet_balances(wallet_id) WHERE origin_payment_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_wallet_balances_origin
+	ON t_wallet_balances(wallet_id, origin_payment_id) WHERE origin_payment_id IS NOT NULL;
+
+-- 同一支払い×同一ルールの行使ログは1行のみ
+CREATE UNIQUE INDEX IF NOT EXISTS uq_reward_logs_payment_rule
+	ON t_reward_logs(payment_id, rule_id);
